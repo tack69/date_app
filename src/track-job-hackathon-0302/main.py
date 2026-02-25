@@ -1,7 +1,10 @@
+import urllib
 import arrow
 import re
+from certifi import contents
+import dotenv
 import streamlit as st
-import openai
+from google import genai
 import ics
 import json
 import os
@@ -11,21 +14,21 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# OpenAI APIキーの設定
-OPENAI_API_KEY = os.environ['OPEN_API_KEY']
-openai.api_key = OPENAI_API_KEY
+# gemini APIキーの設定
+GEMINI_KEY = os.environ.get("GEMINI_KEY")
+client = genai.Client(api_key=GEMINI_KEY)
+
 
 # イベントの保存ディレクトリ
 EVENT_DIR = "events"
 os.makedirs(EVENT_DIR, exist_ok=True)
-
 
 def extract_event_info(email_content):
     # 現在の年度を取得 (4月以降は次の年度)
     current_year = datetime.now().year
     
     """OpenAIを使用してメール内容を解析し、イベント情報を抽出する"""
-    client = openai.OpenAI(api_key=OPENAI_API_KEY)
+    model = "gemini-2.0-flash"
 
     prompt = f"""
     あなたはメールの内容を解析し、イベント情報を抽出するAIアシスタントです。
@@ -38,6 +41,7 @@ def extract_event_info(email_content):
     - メールにある時間は日本標準時 (JST) です。つまりZ+9です。
     - 年度が省略されている場合の年度は、イベントの日付が現在の日付よりも遅れている場合は{int(current_year)+1}、進んでいる場合は{current_year}としてください。
     - 終了時間が明示されていない場合、開始時間の一時間後としてください。
+    - JSONデータのみを出力してください。説明文やその他テキストは不要です
     - イベントの場合、次のJSONフォーマットで出力してください：
       {{
         "title": "イベント名",
@@ -48,35 +52,28 @@ def extract_event_info(email_content):
       }}
     """
 
-    response = client.chat.completions.create(
-        model="gpt-4",
-        messages=[
-            {"role": "system", "content": "あなたはイベント解析AIです。"},
-            {"role": "user", "content": prompt}
-        ]
+    response = client.models.generate_content(
+        model=model,
+        contents=prompt,
     )
-
-    content = response.choices[0].message.content.strip()
+    
+    content = response.text
+    
+    # **バッククォート(````json ... ``` `) を除去**
+    content = re.sub(r"```json|```", "", content).strip()
 
     if content == "not_event":
         return None
 
     try:
         event_info = json.loads(content)
-        # **日付フォーマットの修正し、年度の記載のない場合には、補完する**
-        current_year = datetime.now().year
+        
         def fix_date_format(date_str):
             # 日付がYYYY-MM-DD HH:mm形式であることを確認
             match = re.match(
                 r"(\d{4})-(\d{1,2})-(\d{1,2}) (\d{2}):(\d{2})", date_str)
             if match:
-                return date_str  # 形式が正しい場合
-            
-            match = re.match(r"(\d{1,2})-(\d{1,2}) (\d{2}):(\d{2})", date_str)
-            if match:
-                month, day, hour, minute = match.groups()
-                year = current_year if int(month) >= datetime.now().month else current_year + 1
-                return f"{year}-{month.zfill(2)}-{day.zfill(2)} {hour.zfill(2)}:{minute.zfill(2)}"
+                return date_str  # 形式が正しい場合はそのまま返す
 
             # `YYYY-MM-15 HH:MM`のような誤った形式を処理
             parts = date_str.split()
@@ -147,6 +144,37 @@ if st.button("解析を開始"):
             st.write(f"**⏳ 終了時間:** {event_info['end_time']}")
             st.write(f"**📍 場所:** {event_info['location']}")
             st.write(f"**📝 説明:** {event_info['description']}")
+            
+            # .icsファイルの生成
+            ics_path = create_ics_file(event_info)
+            # Goole カレンダーへのリンク生成
+            title = event_info["title"]
+            description = event_info["description"]
+            location = event_info["location"]
+
+            start_dt = datetime.strptime(
+                event_info["start_time"], "%Y-%m-%d %H:%M")
+            end_dt = datetime.strptime(
+                event_info["end_time"], "%Y-%m-%d %H:%M")
+
+            start_str = start_dt.strftime("%Y%m%dT%H%M%S")
+            end_str = end_dt.strftime("%Y%m%dT%H%M%S")
+
+            params = {
+                "action": "TEMPLATE",
+                "text": title,
+                "dates": f"{start_str}/{end_str}",
+                "location": location,
+                "details": description,
+                "ctz": "Asia/Tokyo"
+            }
+
+            base_url = "https://calendar.google.com/calendar/render"
+            encoded_params = urllib.parse.urlencode(
+                params, quote_via=urllib.parse.quote)
+            google_cal_url = f"{base_url}?{encoded_params}"
+            ###
+            st.write(f"👉 [Google カレンダーに追加]({google_cal_url})")
 
             # .icsファイルの生成
             ics_path = create_ics_file(event_info)
